@@ -1,6 +1,8 @@
 require "./spec_helper"
 require "./support/test_tls"
 require "./support/mock_proxy"
+require "./support/mock_tunnel_proxy"
+require "./support/connect_blackhole"
 require "./support/test_server"
 require "http/server"
 require "json"
@@ -48,6 +50,33 @@ module E2E
     error = IO::Memory.new
     process = run_cryload(args, output: output, error: error)
     {process.exit_code, output.to_s, error.to_s}
+  end
+
+  # For runs that used to hang: a regression must fail the spec instead of
+  # stalling the suite until the CI job is killed.
+  def bounded_json_run(args : Array(String), limit : Time::Span = 15.seconds) : Tuple(Int32, JSON::Any)
+    output = IO::Memory.new
+    process = Process.new(
+      CRYLOAD_BIN, args,
+      input: Process::Redirect::Close,
+      output: output,
+      error: Process::Redirect::Close,
+      chdir: PROJECT_ROOT,
+    )
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send process.wait }
+
+    select
+    when status = finished.receive
+      {status.exit_code, JSON.parse(output.to_s)}
+    when timeout(limit)
+      process.terminate(graceful: false)
+      fail "cryload did not finish within #{limit}: #{args.join(' ')}"
+    end
+  end
+
+  def first_transport_error_category(report : JSON::Any) : String
+    report["status"]["transport_errors"][0]["category"].as_s
   end
 
   # Lets a run gather `warmup` worth of samples, signals it, then collects the
@@ -339,6 +368,15 @@ describe "Cryload E2E" do
     output.to_s.should contain("Error Distribution")
     output.to_s.should contain("[connect_refused] 5 errors (100.0%)")
     process.exit_code.should eq(3)
+  end
+
+  it "reports a connect that exceeds --timeout as connect_timeout" do
+    ConnectBlackhole.open do |port|
+      code, report = E2E.bounded_json_run(["http://127.0.0.1:#{port}", "-n", "2", "-c", "1", "--timeout", "300ms", "--json"])
+
+      code.should eq(3)
+      E2E.first_transport_error_category(report).should eq("connect_timeout")
+    end
   end
 
   it "runs for specified duration with -d" do
@@ -694,6 +732,42 @@ describe "Cryload E2E" do
     process.exit_code.should eq(2)
   end
 
+  it "exits with a config error instead of crashing on non-finite or out-of-range numbers" do
+    [
+      {["--rate", "inf"], "Invalid value 'inf' for -q/--rate"},
+      {["--rate", "nan"], "Invalid value 'nan' for -q/--rate"},
+      {["--rate", "1e-10"], "Rate must be at least"},
+      {["--max-p99", "nan"], "Invalid value 'nan' for --max-p99"},
+      {["--min-rps", "inf"], "Invalid value 'inf' for --min-rps"},
+      {["--max-fail-rate", "nan"], "Invalid value 'nan' for --max-fail-rate"},
+      {["--url-threshold", "/ max-p99 inf"], "Invalid --url-threshold value 'inf'"},
+      {["-d", "inf"], "Invalid duration 'inf' for -d"},
+      {["--timeout", "1e10"], "Invalid duration '1e10' for --timeout"},
+      {["--warmup", "99999999999h"], "Invalid duration '99999999999h' for --warmup"},
+    ].each do |flag_args, message|
+      code, output, error = E2E.text_run(["http://localhost:8080", "-n", "5"] + flag_args)
+
+      combined = output + error
+      combined.should_not contain("Unhandled exception")
+      combined.should contain(message)
+      code.should eq(2)
+    end
+  end
+
+  it "renders a huge but finite threshold limit in the report" do
+    server, port = TestServer.start do |context|
+      context.response.print "OK"
+    end
+
+    code, output, error = E2E.text_run(["http://127.0.0.1:#{port}", "-n", "3", "--max-p99", "1e300", "--rate", "1e19"])
+
+    server.close
+
+    (output + error).should_not contain("Unhandled exception")
+    output.should contain("1.0e+300")
+    code.should eq(0)
+  end
+
   it "exits with a config error on invalid output format" do
     output = IO::Memory.new
     error = IO::Memory.new
@@ -712,6 +786,31 @@ describe "Cryload E2E" do
     combined = output.to_s + error.to_s
     combined.should contain("Please specify only one JSON output source")
     process.exit_code.should eq(2)
+  end
+
+  it "counts compressed response bodies as wire bytes, not inflated bytes" do
+    body = "a" * 10_000
+    encodings = [] of String
+    encodings_mutex = Mutex.new
+    server = HTTP::Server.new([HTTP::CompressHandler.new]) do |context|
+      encodings_mutex.synchronize { encodings << context.request.headers["Accept-Encoding"]?.to_s }
+      context.response.print body
+    end
+    port = server.bind_unused_port.port
+    spawn { server.listen }
+
+    code, compressed = E2E.json_run(["http://127.0.0.1:#{port}", "-n", "3", "-c", "1", "--json"])
+    identity_code, identity = E2E.json_run(["http://127.0.0.1:#{port}", "-n", "3", "-c", "1", "-H", "Accept-Encoding: identity", "--json"])
+
+    server.close
+
+    code.should eq(0)
+    identity_code.should eq(0)
+    encodings_mutex.synchronize { encodings.first(3).should eq(["gzip, deflate"] * 3) }
+    wire_bytes = compressed["transfer"]["total_bytes"].as_i
+    wire_bytes.should be > 0
+    wire_bytes.should be < body.bytesize
+    identity["transfer"]["total_bytes"].as_i.should eq(body.bytesize * 3)
   end
 
   it "outputs json with --json including p95 and p99" do
@@ -1246,6 +1345,74 @@ describe "Cryload E2E" do
     end
   end
 
+  it "sends proxy credentials on plain-HTTP requests through --proxy" do
+    server, proxy_port, request_lines, lines_mutex = MockProxy.start
+
+    code, _, _ = E2E.text_run(["http://127.0.0.1:19999", "--proxy", "http://user:pass@127.0.0.1:#{proxy_port}", "-n", "2"])
+
+    server.close
+
+    code.should eq(0)
+    lines_mutex.synchronize do
+      request_lines.count("Proxy-Authorization: Basic #{Base64.strict_encode("user:pass")}").should eq(2)
+    end
+  end
+
+  it "reconnects an HTTPS tunnel after the target closes the connection" do
+    target, target_port = TestTls.start do |context|
+      context.response.headers["Connection"] = "close"
+      context.response.print "tunnelled"
+    end
+    proxy, proxy_port, lines, lines_mutex = MockTunnelProxy.start
+
+    code, report = E2E.bounded_json_run([
+      "https://127.0.0.1:#{target_port}", "--proxy", "http://127.0.0.1:#{proxy_port}",
+      "--insecure", "-n", "4", "-c", "1", "--json",
+    ])
+
+    proxy.close
+    target.close
+
+    code.should eq(0)
+    report["status"]["successful_count"].as_i.should eq(4)
+    report["status"]["transport_errors"].as_a.should be_empty
+    lines_mutex.synchronize do
+      lines.count(&.starts_with?("CONNECT 127.0.0.1:#{target_port} ")).should eq(4)
+    end
+  end
+
+  it "tunnels through an https:// proxy" do
+    target, target_port = TestTls.start do |context|
+      context.response.print "tunnelled"
+    end
+    proxy, proxy_port, _, _ = MockTunnelProxy.start(tls: TestTls.server_context)
+
+    code, report = E2E.bounded_json_run([
+      "https://127.0.0.1:#{target_port}", "--proxy", "https://127.0.0.1:#{proxy_port}",
+      "--insecure", "-n", "2", "-c", "1", "--json",
+    ])
+
+    proxy.close
+    target.close
+
+    code.should eq(0)
+    report["status"]["successful_count"].as_i.should eq(2)
+  end
+
+  it "applies --timeout to a proxy that never answers CONNECT" do
+    proxy, proxy_port, _, _ = MockTunnelProxy.start(respond: false)
+
+    code, report = E2E.bounded_json_run([
+      "https://127.0.0.1:1", "--proxy", "http://127.0.0.1:#{proxy_port}",
+      "--timeout", "300ms", "-n", "1", "--json",
+    ])
+
+    proxy.close
+
+    code.should eq(3)
+    E2E.first_transport_error_category(report).should eq("read_timeout")
+  end
+
   # v6: multi-core load generation -----------------------------------------
 
   it "reports the requested --workers count" do
@@ -1771,6 +1938,57 @@ describe "Cryload E2E" do
   end
 
   # v6: verdict and signals -------------------------------------------------
+
+  it "exits with the printed verdict even when the report drains slowly" do
+    server, port = TestServer.start do |context|
+      context.response.print "OK"
+    end
+
+    # 800 per-URL entries push the JSON report past the pipe buffer, so writing
+    # it blocks until this spec reads. The gates must not be re-evaluated over
+    # that wait: 800 requests over ~3 s would fall below --min-rps 500.
+    urls = (1..800).map { |i| "http://127.0.0.1:#{port}/u#{i}" }
+    E2E.with_urls_file(urls) do |path|
+      reader, writer = IO.pipe
+      process = Process.new(
+        CRYLOAD_BIN, ["--urls-file", path, "-n", "800", "-c", "4", "--min-rps", "500", "--json"],
+        input: Process::Redirect::Close,
+        output: writer,
+        error: Process::Redirect::Close,
+        chdir: PROJECT_ROOT,
+      )
+      writer.close
+      sleep 3.seconds
+      report = JSON.parse(reader.gets_to_end)
+      reader.close
+      code = process.wait.exit_code
+
+      server.close
+
+      report["verdict"]["exit_code"].as_i.should eq(0)
+      report["summary"]["elapsed_seconds"].as_f.should be < 2.0
+      code.should eq(0)
+    end
+  end
+
+  it "reports requests from an interrupted -n run whose worker quotas are below a batch" do
+    server, port = TestServer.start do |context|
+      context.response.print "OK"
+    end
+
+    # Each worker's quota (100) never reaches BATCH_FLUSH_SIZE, so only a timed
+    # flush gets these requests into the report before the run ends.
+    code, report = E2E.signal_run(
+      ["http://127.0.0.1:#{port}", "-n", "200", "-c", "2", "-q", "40", "--json"],
+      Signal::INT,
+      warmup: 2.seconds,
+    )
+
+    server.close
+
+    code.should eq(130)
+    JSON.parse(report)["summary"]["requests"].as_i.should be > 0
+  end
 
   it "matches verdict.exit_code to the process exit code" do
     server, port = TestServer.start do |context|
